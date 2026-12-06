@@ -31,45 +31,95 @@ const app = express();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Keep one initialization promise for this server instance.
-const databaseReady = Promise.resolve().then(() => connectDB());
+// ==========================================
+// CORS - BEFORE DATABASE AND API ROUTES
+// ==========================================
 
-databaseReady.catch((error) => {
-  console.error('Database initialization failed:', error.message);
-});
-
-app.use(express.json());
-
-// Enable full CORS (automatically handles preflight OPTIONS requests)
 app.use(
   cors({
     origin: '*',
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    methods: [
+      'GET',
+      'POST',
+      'PUT',
+      'PATCH',
+      'DELETE',
+      'OPTIONS',
+    ],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+    ],
+    optionsSuccessStatus: 204,
+    maxAge: 86400,
   })
 );
+
+app.use(express.json());
+
+// ==========================================
+// STATIC FILES
+// ==========================================
 
 app.use(
   '/uploads',
   express.static(path.join(__dirname, 'uploads'))
 );
 
+// ==========================================
+// HEALTH CHECK
+// ==========================================
+
 app.get('/', (req, res) => {
-  res.send('Plaza Management API is running...');
+  res.status(200).send(
+    'Plaza Management API is running...'
+  );
 });
 
-// API routes waiting for DB initialization
-app.use('/api', async (req, res, next) => {
+app.get('/health', async (req, res) => {
   try {
-    await databaseReady;
-    next();
-  } catch {
-    res.status(503).json({
+    await connectDB();
+
+    return res.status(200).json({
+      success: true,
+      server: 'running',
+      database: 'connected',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    return res.status(503).json({
       success: false,
-      message: 'Database connection unavailable',
+      server: 'running',
+      database: 'unavailable',
     });
   }
 });
+
+// ==========================================
+// DATABASE CONNECTION MIDDLEWARE
+// ==========================================
+
+app.use('/api', async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    console.error(
+      'Database middleware error:',
+      error.message
+    );
+
+    return res.status(503).json({
+      success: false,
+      message:
+        'Database temporarily unavailable. Please try again.',
+    });
+  }
+});
+
+// ==========================================
+// API ROUTES
+// ==========================================
 
 app.use('/api/auth', authRoutes);
 app.use('/api/dashboard', dashboardRoutes);
@@ -82,20 +132,35 @@ app.use('/api/reports', reportRoutes);
 app.use('/api/exports', exportRoutes);
 app.use('/api/cron', cronRoutes);
 
+// ==========================================
+// INVOICE AUTOMATION
+// ==========================================
+
 const runInvoiceJob = async () => {
   try {
-    await databaseReady;
+    await connectDB();
 
-    const result = await generateCurrentMonthInvoices();
+    const result =
+      await generateCurrentMonthInvoices();
 
     console.log('Invoice automation:', result);
   } catch (error) {
-    console.error('Invoice automation failed:', error.message);
+    console.error(
+      'Invoice automation failed:',
+      error.message
+    );
   }
 };
 
+// ==========================================
+// EXPORT CLEANUP
+// ==========================================
+
 const cleanupExports = async () => {
-  const directory = path.join(tmpdir(), 'plaza-exports');
+  const directory = path.join(
+    tmpdir(),
+    'plaza-exports'
+  );
 
   try {
     const entries = await fs.readdir(directory, {
@@ -110,27 +175,71 @@ const cleanupExports = async () => {
         continue;
       }
 
-      const filePath = path.join(directory, entry.name);
+      const filePath = path.join(
+        directory,
+        entry.name
+      );
 
       try {
         const stats = await fs.stat(filePath);
 
-        if (Date.now() - stats.mtimeMs > 24 * 60 * 60 * 1000) {
+        if (
+          Date.now() - stats.mtimeMs >
+          24 * 60 * 60 * 1000
+        ) {
           await fs.unlink(filePath);
         }
       } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+        if (error.code !== 'ENOENT') {
+          throw error;
+        }
       }
     }
   } catch (error) {
     if (error.code !== 'ENOENT') {
-      console.error('Export cleanup failed:', error.message);
+      console.error(
+        'Export cleanup failed:',
+        error.message
+      );
     }
   }
 };
 
-// Vercel sets VERCEL=1.
-// For another serverless host, explicitly set SERVERLESS=true.
+// ==========================================
+// 404 HANDLER
+// ==========================================
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: 'Route not found',
+  });
+});
+
+// ==========================================
+// GLOBAL ERROR HANDLER
+// ==========================================
+
+app.use((error, req, res, next) => {
+  console.error(
+    'Unhandled API error:',
+    error.message
+  );
+
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  return res.status(500).json({
+    success: false,
+    message: 'Internal server error',
+  });
+});
+
+// ==========================================
+// LOCAL / SERVERLESS ENVIRONMENT
+// ==========================================
+
 const isServerless =
   process.env.VERCEL === '1' ||
   process.env.SERVERLESS === 'true';
@@ -138,32 +247,30 @@ const isServerless =
 if (!isServerless) {
   const PORT = process.env.PORT || 5000;
 
-  databaseReady
-    .then(() => {
-      app.listen(PORT, () => {
-        console.log(`Server running on port ${PORT}`);
-      });
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
 
-      if (process.env.ENABLE_INTERNAL_CRON !== 'false') {
-        // Check shortly after midnight, Pakistan time.
-        cron.schedule('5 0 * * *', runInvoiceJob, {
-          timezone: 'Asia/Karachi',
-          noOverlap: true,
-        });
+  connectDB().catch((error) => {
+    console.error(
+      'Initial database connection failed:',
+      error.message
+    );
+  });
 
-        cron.schedule('0 2 * * *', cleanupExports, {
-          timezone: 'Asia/Karachi',
-          noOverlap: true,
-        });
-
-        // Catch missing current-month invoices after restart.
-        void runInvoiceJob();
-      }
-    })
-    .catch((error) => {
-      console.error('Server startup failed:', error.message);
-      process.exitCode = 1;
+  if (process.env.ENABLE_INTERNAL_CRON !== 'false') {
+    cron.schedule('5 0 * * *', runInvoiceJob, {
+      timezone: 'Asia/Karachi',
+      noOverlap: true,
     });
+
+    cron.schedule('0 2 * * *', cleanupExports, {
+      timezone: 'Asia/Karachi',
+      noOverlap: true,
+    });
+
+    void runInvoiceJob();
+  }
 }
 
 export default app;
